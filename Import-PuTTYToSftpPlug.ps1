@@ -3,9 +3,11 @@
 # - Adds new connections to sftpplug.ini
 # - Skips existing connections (by name)
 # - Converts key paths: .ppk -> .pub/.pem
+# - Optionally converts PPK keys to OpenSSH format
 
 param(
-    [string]$SftpPlugIni
+    [string]$SftpPlugIni,
+    [switch]$ConvertKeys
 )
 
 $ErrorActionPreference = "Stop"
@@ -26,6 +28,45 @@ else {
 Write-Host "Using ini file: $SftpPlugIni" -ForegroundColor Gray
 
 Add-Type -AssemblyName System.Web
+Add-Type -AssemblyName System.Numerics
+
+# Import PPK conversion functions from Convert-PPKToOpenSSH.ps1
+$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$convertScript = Join-Path $scriptDir "Convert-PPKToOpenSSH.ps1"
+
+# Define key conversion function (inline from Convert-PPKToOpenSSH.ps1)
+# Returns: "converted", "skipped", or "failed"
+function Convert-PPKFile {
+    param(
+        [string]$PpkPath
+    )
+
+    if (-not (Test-Path $PpkPath)) {
+        return "failed"
+    }
+
+    $basePath = $PpkPath -replace '\.ppk$', ''
+    $pubFile = "$basePath.pub"
+    $pemFile = "$basePath.pem"
+
+    # Skip if both files already exist
+    if ((Test-Path $pubFile) -and (Test-Path $pemFile)) {
+        return "skipped"
+    }
+
+    # Use the external script if available
+    if (Test-Path $convertScript) {
+        try {
+            & $convertScript -PpkFile $PpkPath -OutputDir (Split-Path $PpkPath -Parent) 2>$null
+            return "converted"
+        }
+        catch {
+            return "failed"
+        }
+    }
+
+    return "failed"
+}
 
 # Read existing connections from sftpplug.ini
 function Get-ExistingConnections {
@@ -157,11 +198,33 @@ Write-Host ""
 # Process sessions
 $added = 0
 $skipped = @()
+$keysConverted = 0
+$keysSkipped = @()
+$keysFailed = @()
 
 foreach ($session in $sessions) {
     if ($existing.ContainsKey($session.Name)) {
         $skipped += $session.Name
         continue
+    }
+
+    # Convert PPK keys if requested
+    if ($ConvertKeys -and $session.KeyFile) {
+        $result = Convert-PPKFile -PpkPath $session.KeyFile
+        switch ($result) {
+            "converted" {
+                $keysConverted++
+                Write-Host "  Key converted: $($session.KeyFile)" -ForegroundColor Gray
+            }
+            "skipped" {
+                $keysSkipped += $session.KeyFile
+                Write-Host "  Key skipped (exists): $($session.KeyFile)" -ForegroundColor Yellow
+            }
+            "failed" {
+                $keysFailed += $session.KeyFile
+                Write-Host "  Key failed: $($session.KeyFile)" -ForegroundColor Red
+            }
+        }
     }
 
     $connectionText = Format-Connection -Session $session
@@ -174,6 +237,19 @@ Write-Host ""
 Write-Host "=== Summary ===" -ForegroundColor Cyan
 Write-Host "Added: $added connections" -ForegroundColor Green
 
+if ($ConvertKeys) {
+    Write-Host "Keys converted: $keysConverted" -ForegroundColor Green
+    if ($keysSkipped.Count -gt 0) {
+        Write-Host "Keys skipped: $($keysSkipped.Count) (already exist)" -ForegroundColor Yellow
+    }
+    if ($keysFailed.Count -gt 0) {
+        Write-Host "Keys failed: $($keysFailed.Count)" -ForegroundColor Red
+        foreach ($key in $keysFailed) {
+            Write-Host "  - $key" -ForegroundColor Red
+        }
+    }
+}
+
 if ($skipped.Count -gt 0) {
     Write-Host "Skipped: $($skipped.Count) connections (already exist):" -ForegroundColor Yellow
     foreach ($name in $skipped) {
@@ -183,6 +259,8 @@ if ($skipped.Count -gt 0) {
     Write-Host "To update a skipped connection: delete it from sftpplug.ini and run this script again" -ForegroundColor Gray
 }
 
-Write-Host ""
-Write-Host "NOTE: For key authentication, make sure you have .pub and .pem files" -ForegroundColor Cyan
-Write-Host "Convert PPK to PEM using PuTTYgen: Conversions -> Export OpenSSH key" -ForegroundColor Cyan
+if (-not $ConvertKeys) {
+    Write-Host ""
+    Write-Host "NOTE: For key authentication, make sure you have .pub and .pem files" -ForegroundColor Cyan
+    Write-Host "Use -ConvertKeys parameter to auto-convert PPK files, or run Convert-PPKToOpenSSH.ps1 manually" -ForegroundColor Cyan
+}
