@@ -1,0 +1,188 @@
+# Import PuTTY sessions to Total Commander SFTP plugin (sftpplug.ini)
+# - Loads SSH sessions from PuTTY registry
+# - Adds new connections to sftpplug.ini
+# - Skips existing connections (by name)
+# - Converts key paths: .ppk -> .pub/.pem
+
+param(
+    [string]$SftpPlugIni
+)
+
+$ErrorActionPreference = "Stop"
+
+# Default to current directory if not provided or empty
+if (-not $SftpPlugIni) {
+    $SftpPlugIni = Join-Path (Get-Location) "sftpplug.ini"
+}
+else {
+    # Trim trailing slashes and quotes to avoid path issues (\"  at end becomes escaped quote)
+    $SftpPlugIni = $SftpPlugIni.Trim().TrimEnd('\', '/', '"')
+    # If path is a directory, append sftpplug.ini
+    if (Test-Path $SftpPlugIni -PathType Container) {
+        $SftpPlugIni = Join-Path $SftpPlugIni "sftpplug.ini"
+    }
+}
+
+Write-Host "Using ini file: $SftpPlugIni" -ForegroundColor Gray
+
+Add-Type -AssemblyName System.Web
+
+# Read existing connections from sftpplug.ini
+function Get-ExistingConnections {
+    param([string]$IniPath)
+
+    $existing = @{}
+    if ((Test-Path $IniPath) -and -not (Test-Path $IniPath -PathType Container)) {
+        $content = Get-Content $IniPath -Raw
+        $matches = [regex]::Matches($content, '^\[([^\]]+)\]', 'Multiline')
+        foreach ($match in $matches) {
+            $name = $match.Groups[1].Value
+            if ($name -ne "General") {
+                $existing[$name] = $true
+            }
+        }
+    }
+    return $existing
+}
+
+# Get PuTTY sessions from registry
+function Get-PuTTYSessions {
+    $sessions = @()
+    $puttyRegPath = "HKCU:\Software\SimonTatham\PuTTY\Sessions"
+
+    if (-not (Test-Path $puttyRegPath)) {
+        Write-Host "PuTTY sessions not found in registry" -ForegroundColor Red
+        return $sessions
+    }
+
+    $sessionKeys = Get-ChildItem -Path $puttyRegPath -ErrorAction SilentlyContinue
+
+    foreach ($sessionKey in $sessionKeys) {
+        $props = Get-ItemProperty -Path $sessionKey.PSPath
+        $sessionName = [System.Web.HttpUtility]::UrlDecode($sessionKey.PSChildName)
+
+        # Skip non-SSH sessions
+        if ($props.Protocol -ne "ssh") {
+            continue
+        }
+
+        # Skip if no hostname
+        if (-not $props.HostName) {
+            continue
+        }
+
+        $session = @{
+            Name = $sessionName
+            Host = $props.HostName
+            Port = if ($props.PortNumber) { $props.PortNumber } else { 22 }
+            User = $props.UserName
+            KeyFile = $props.PublicKeyFile
+        }
+
+        $sessions += $session
+    }
+
+    return $sessions
+}
+
+# Convert PPK path to pub/pem paths
+function Convert-KeyPath {
+    param([string]$PpkPath)
+
+    if (-not $PpkPath) {
+        return @{ Pub = ""; Pem = "" }
+    }
+
+    $basePath = $PpkPath -replace '\.ppk$', ''
+    return @{
+        Pub = "$basePath.pub"
+        Pem = "$basePath.pem"
+    }
+}
+
+# Format connection for ini file
+function Format-Connection {
+    param($Session)
+
+    $keys = Convert-KeyPath -PpkPath $Session.KeyFile
+
+    # Combine host and port in server field
+    $serverValue = if ($Session.Port -and $Session.Port -ne 22) {
+        "$($Session.Host):$($Session.Port)"
+    } else {
+        $Session.Host
+    }
+
+    $lines = @()
+    $lines += "[$($Session.Name)]"
+    $lines += "server=$serverValue"
+    if ($Session.User) {
+        $lines += "user=$($Session.User)"
+    }
+    if ($keys.Pem) {
+        $lines += "pubkeyfile=$($keys.Pub)"
+        $lines += "privkeyfile=$($keys.Pem)"
+    }
+    $lines += "codepage=0"
+    $lines += "proxynr=1"
+    $lines += "unixlinebreaks=1"
+    $lines += "filemod=664"
+    $lines += "scpfordata=1"
+    $lines += "largefilesupport=1"
+    $lines += ""
+
+    return $lines -join "`r`n"
+}
+
+# Main script
+Write-Host "=== PuTTY to SFTP Plugin Importer ===" -ForegroundColor Cyan
+Write-Host ""
+
+# Check if ini file exists, create with General section if not
+if (-not (Test-Path $SftpPlugIni)) {
+    Write-Host "Creating new sftpplug.ini..." -ForegroundColor Yellow
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($SftpPlugIni, "[General]`r`nusepasswordmanager=1`r`n`r`n", $utf8NoBom)
+}
+
+# Get existing connections
+$existing = Get-ExistingConnections -IniPath $SftpPlugIni
+Write-Host "Found $($existing.Count) existing connections in sftpplug.ini" -ForegroundColor Gray
+
+# Get PuTTY sessions
+$sessions = Get-PuTTYSessions
+Write-Host "Found $($sessions.Count) SSH sessions in PuTTY" -ForegroundColor Gray
+Write-Host ""
+
+# Process sessions
+$added = 0
+$skipped = @()
+
+foreach ($session in $sessions) {
+    if ($existing.ContainsKey($session.Name)) {
+        $skipped += $session.Name
+        continue
+    }
+
+    $connectionText = Format-Connection -Session $session
+    Add-Content -Path $SftpPlugIni -Value $connectionText -NoNewline
+    $added++
+    Write-Host "Added: $($session.Name)" -ForegroundColor Green
+}
+
+Write-Host ""
+Write-Host "=== Summary ===" -ForegroundColor Cyan
+Write-Host "Added: $added connections" -ForegroundColor Green
+
+if ($skipped.Count -gt 0) {
+    Write-Host "Skipped: $($skipped.Count) connections (already exist):" -ForegroundColor Yellow
+    foreach ($name in $skipped) {
+        Write-Host "  - $name" -ForegroundColor Yellow
+    }
+    Write-Host ""
+    Write-Host "To update a skipped connection: delete it from sftpplug.ini and run this script again" -ForegroundColor Gray
+}
+
+Write-Host ""
+Write-Host "NOTE: For key authentication, make sure you have .pub and .pem files" -ForegroundColor Cyan
+Write-Host "Convert PPK to PEM using PuTTYgen: Conversions -> Export OpenSSH key" -ForegroundColor Cyan
