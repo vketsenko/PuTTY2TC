@@ -8,6 +8,7 @@
 param(
     [string]$SftpPlugIni,
     [switch]$ConvertKeys,
+    [string]$Passphrase = "",
     [switch]$WhatIf,
     [switch]$Backup,
     [switch]$List
@@ -37,18 +38,40 @@ Add-Type -AssemblyName System.Numerics
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $convertScript = Join-Path $scriptDir "Convert-PPKToOpenSSH.ps1"
 
+# Get key type from PPK file (without full conversion)
+# Returns: "ssh-rsa", "ssh-ed25519", or $null if unknown/not found
+function Get-PPKKeyType {
+    param([string]$PpkPath)
+
+    if (-not $PpkPath -or -not (Test-Path $PpkPath)) {
+        return $null
+    }
+
+    try {
+        $content = Get-Content $PpkPath -Raw
+        if ($content -match "PuTTY-User-Key-File-\d+:\s*(\S+)") {
+            return $matches[1]
+        }
+    }
+    catch {
+        return $null
+    }
+    return $null
+}
+
 # Define key conversion function (inline from Convert-PPKToOpenSSH.ps1)
 # Returns: "converted", "skipped", or "failed"
 function Convert-PPKFile {
     param(
-        [string]$PpkPath
+        [string]$PpkPath,
+        [string]$KeyPassphrase = ""
     )
 
     if (-not (Test-Path $PpkPath)) {
         return "failed"
     }
 
-    $basePath = $PpkPath -replace '\.ppk$', ''
+    $basePath = $PpkPath -replace '(?i)\.ppk$', ''
     $pubFile = "$basePath.pub"
     $pemFile = "$basePath.pem"
 
@@ -60,15 +83,16 @@ function Convert-PPKFile {
     # Use the external script if available
     if (Test-Path $convertScript) {
         try {
-            & $convertScript -PpkFile $PpkPath -OutputDir (Split-Path $PpkPath -Parent) 2>$null
+            & $convertScript -PpkFile $PpkPath -OutputDir (Split-Path $PpkPath -Parent) -Passphrase $KeyPassphrase
             return "converted"
         }
         catch {
-            return "failed"
+            # Return error message for display
+            return "failed:$($_.Exception.Message)"
         }
     }
 
-    return "failed"
+    return "failed:Converter script not found"
 }
 
 # Read existing connections from sftpplug.ini
@@ -77,9 +101,9 @@ function Get-ExistingConnections {
 
     $existing = @{}
     if ((Test-Path $IniPath) -and -not (Test-Path $IniPath -PathType Container)) {
-        $content = Get-Content $IniPath -Raw
-        $matches = [regex]::Matches($content, '^\[([^\]]+)\]', 'Multiline')
-        foreach ($match in $matches) {
+        $content = Get-Content $IniPath -Raw -Encoding UTF8
+        $sectionMatches = [regex]::Matches($content, '^\[([^\]]+)\]', 'Multiline')
+        foreach ($match in $sectionMatches) {
             $name = $match.Groups[1].Value
             if ($name -ne "General") {
                 $existing[$name] = $true
@@ -137,7 +161,7 @@ function Convert-KeyPath {
         return @{ Pub = ""; Pem = "" }
     }
 
-    $basePath = $PpkPath -replace '\.ppk$', ''
+    $basePath = $PpkPath -replace '(?i)\.ppk$', ''
     return @{
         Pub = "$basePath.pub"
         Pem = "$basePath.pem"
@@ -146,7 +170,10 @@ function Convert-KeyPath {
 
 # Format connection for ini file
 function Format-Connection {
-    param($Session)
+    param(
+        $Session,
+        [switch]$SkipKeyFiles
+    )
 
     $keys = Convert-KeyPath -PpkPath $Session.KeyFile
 
@@ -163,7 +190,7 @@ function Format-Connection {
     if ($Session.User) {
         $lines += "user=$($Session.User)"
     }
-    if ($keys.Pem) {
+    if ($keys.Pem -and -not $SkipKeyFiles) {
         $lines += "pubkeyfile=$($keys.Pub)"
         $lines += "privkeyfile=$($keys.Pem)"
     }
@@ -242,6 +269,7 @@ $skipped = @()
 $keysConverted = 0
 $keysSkipped = @()
 $keysFailed = @()
+$keysEd25519 = @()
 
 foreach ($session in $sessions) {
     if ($existing.ContainsKey($session.Name)) {
@@ -249,8 +277,19 @@ foreach ($session in $sessions) {
         continue
     }
 
-    # Convert PPK keys if requested
-    if ($ConvertKeys -and $session.KeyFile) {
+    # Check for Ed25519 keys (not supported by TC SFTP plugin)
+    $skipKeyFiles = $false
+    if ($session.KeyFile) {
+        $keyType = Get-PPKKeyType -PpkPath $session.KeyFile
+        if ($keyType -eq "ssh-ed25519") {
+            $keysEd25519 += $session.KeyFile
+            $skipKeyFiles = $true
+            Write-Host "  WARNING: Ed25519 key not supported by SFTP plugin, skipping key files: $($session.KeyFile)" -ForegroundColor Yellow
+        }
+    }
+
+    # Convert PPK keys if requested (and not Ed25519)
+    if ($ConvertKeys -and $session.KeyFile -and -not $skipKeyFiles) {
         if ($WhatIf) {
             $keys = Convert-KeyPath -PpkPath $session.KeyFile
             if ((Test-Path $keys.Pub) -and (Test-Path $keys.Pem)) {
@@ -264,25 +303,28 @@ foreach ($session in $sessions) {
                 Write-Host "  Key would fail (not found): $($session.KeyFile)" -ForegroundColor Red
             }
         } else {
-            $result = Convert-PPKFile -PpkPath $session.KeyFile
-            switch ($result) {
-                "converted" {
-                    $keysConverted++
-                    Write-Host "  Key converted: $($session.KeyFile)" -ForegroundColor Gray
-                }
-                "skipped" {
-                    $keysSkipped += $session.KeyFile
-                    Write-Host "  Key skipped (exists): $($session.KeyFile)" -ForegroundColor Yellow
-                }
-                "failed" {
-                    $keysFailed += $session.KeyFile
-                    Write-Host "  Key failed: $($session.KeyFile)" -ForegroundColor Red
-                }
+            $result = Convert-PPKFile -PpkPath $session.KeyFile -KeyPassphrase $Passphrase
+            if ($result -eq "converted") {
+                $keysConverted++
+                Write-Host "  Key converted: $($session.KeyFile)" -ForegroundColor Gray
+            }
+            elseif ($result -eq "skipped") {
+                $keysSkipped += $session.KeyFile
+                Write-Host "  Key skipped (exists): $($session.KeyFile)" -ForegroundColor Yellow
+            }
+            elseif ($result -like "failed:*") {
+                $keysFailed += $session.KeyFile
+                $errorMsg = $result.Substring(7)
+                Write-Host "  Key failed: $($session.KeyFile) - $errorMsg" -ForegroundColor Red
+            }
+            else {
+                $keysFailed += $session.KeyFile
+                Write-Host "  Key failed: $($session.KeyFile)" -ForegroundColor Red
             }
         }
     }
 
-    $connectionText = Format-Connection -Session $session
+    $connectionText = Format-Connection -Session $session -SkipKeyFiles:$skipKeyFiles
     if ($WhatIf) {
         $added++
         Write-Host "Would add: $($session.Name)" -ForegroundColor Green
@@ -310,6 +352,11 @@ if ($ConvertKeys) {
             Write-Host "  - $key" -ForegroundColor Red
         }
     }
+}
+
+if ($keysEd25519.Count -gt 0) {
+    Write-Host "Ed25519 keys skipped: $($keysEd25519.Count) (not supported by SFTP plugin)" -ForegroundColor Yellow
+    Write-Host "  These sessions were added without key authentication - use password or convert to RSA keys" -ForegroundColor Gray
 }
 
 if ($skipped.Count -gt 0) {
