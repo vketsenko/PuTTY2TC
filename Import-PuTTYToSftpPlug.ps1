@@ -7,7 +7,10 @@
 
 param(
     [string]$SftpPlugIni,
-    [switch]$ConvertKeys
+    [switch]$ConvertKeys,
+    [switch]$WhatIf,
+    [switch]$Backup,
+    [switch]$List
 )
 
 $ErrorActionPreference = "Stop"
@@ -176,14 +179,52 @@ function Format-Connection {
 }
 
 # Main script
-Write-Host "=== PuTTY to SFTP Plugin Importer ===" -ForegroundColor Cyan
+
+# List mode - just show PuTTY sessions and exit
+if ($List) {
+    Write-Host "=== PuTTY SSH Sessions ===" -ForegroundColor Cyan
+    Write-Host ""
+
+    $sessions = Get-PuTTYSessions
+    if ($sessions.Count -eq 0) {
+        Write-Host "No SSH sessions found in PuTTY" -ForegroundColor Yellow
+    } else {
+        foreach ($session in $sessions) {
+            $portInfo = if ($session.Port -ne 22) { ":$($session.Port)" } else { "" }
+            $userInfo = if ($session.User) { "$($session.User)@" } else { "" }
+            $keyInfo = if ($session.KeyFile) { " [key: $($session.KeyFile)]" } else { "" }
+            Write-Host "  $($session.Name)" -ForegroundColor Green -NoNewline
+            Write-Host " -> $userInfo$($session.Host)$portInfo$keyInfo" -ForegroundColor Gray
+        }
+        Write-Host ""
+        Write-Host "Total: $($sessions.Count) SSH sessions" -ForegroundColor Cyan
+    }
+    exit 0
+}
+
+$modeText = if ($WhatIf) { " (DRY RUN)" } else { "" }
+Write-Host "=== PuTTY to SFTP Plugin Importer$modeText ===" -ForegroundColor Cyan
 Write-Host ""
 
 # Check if ini file exists, create with General section if not
 if (-not (Test-Path $SftpPlugIni)) {
-    Write-Host "Creating new sftpplug.ini..." -ForegroundColor Yellow
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText($SftpPlugIni, "[General]`r`nusepasswordmanager=1`r`n`r`n", $utf8NoBom)
+    if ($WhatIf) {
+        Write-Host "Would create new sftpplug.ini..." -ForegroundColor Yellow
+    } else {
+        Write-Host "Creating new sftpplug.ini..." -ForegroundColor Yellow
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($SftpPlugIni, "[General]`r`nusepasswordmanager=1`r`n`r`n", $utf8NoBom)
+    }
+} elseif ($Backup) {
+    # Backup existing ini file
+    $timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
+    $backupPath = $SftpPlugIni -replace '\.ini$', "_backup_$timestamp.ini"
+    if ($WhatIf) {
+        Write-Host "Would backup to: $backupPath" -ForegroundColor Yellow
+    } else {
+        Copy-Item -Path $SftpPlugIni -Destination $backupPath
+        Write-Host "Backup created: $backupPath" -ForegroundColor Yellow
+    }
 }
 
 # Get existing connections
@@ -210,27 +251,48 @@ foreach ($session in $sessions) {
 
     # Convert PPK keys if requested
     if ($ConvertKeys -and $session.KeyFile) {
-        $result = Convert-PPKFile -PpkPath $session.KeyFile
-        switch ($result) {
-            "converted" {
-                $keysConverted++
-                Write-Host "  Key converted: $($session.KeyFile)" -ForegroundColor Gray
-            }
-            "skipped" {
+        if ($WhatIf) {
+            $keys = Convert-KeyPath -PpkPath $session.KeyFile
+            if ((Test-Path $keys.Pub) -and (Test-Path $keys.Pem)) {
                 $keysSkipped += $session.KeyFile
-                Write-Host "  Key skipped (exists): $($session.KeyFile)" -ForegroundColor Yellow
-            }
-            "failed" {
+                Write-Host "  Key would be skipped (exists): $($session.KeyFile)" -ForegroundColor Yellow
+            } elseif (Test-Path $session.KeyFile) {
+                $keysConverted++
+                Write-Host "  Key would be converted: $($session.KeyFile)" -ForegroundColor Gray
+            } else {
                 $keysFailed += $session.KeyFile
-                Write-Host "  Key failed: $($session.KeyFile)" -ForegroundColor Red
+                Write-Host "  Key would fail (not found): $($session.KeyFile)" -ForegroundColor Red
+            }
+        } else {
+            $result = Convert-PPKFile -PpkPath $session.KeyFile
+            switch ($result) {
+                "converted" {
+                    $keysConverted++
+                    Write-Host "  Key converted: $($session.KeyFile)" -ForegroundColor Gray
+                }
+                "skipped" {
+                    $keysSkipped += $session.KeyFile
+                    Write-Host "  Key skipped (exists): $($session.KeyFile)" -ForegroundColor Yellow
+                }
+                "failed" {
+                    $keysFailed += $session.KeyFile
+                    Write-Host "  Key failed: $($session.KeyFile)" -ForegroundColor Red
+                }
             }
         }
     }
 
     $connectionText = Format-Connection -Session $session
-    Add-Content -Path $SftpPlugIni -Value $connectionText -NoNewline
-    $added++
-    Write-Host "Added: $($session.Name)" -ForegroundColor Green
+    if ($WhatIf) {
+        $added++
+        Write-Host "Would add: $($session.Name)" -ForegroundColor Green
+    } else {
+        # Use UTF8 without BOM to match the file creation encoding
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::AppendAllText($SftpPlugIni, $connectionText, $utf8NoBom)
+        $added++
+        Write-Host "Added: $($session.Name)" -ForegroundColor Green
+    }
 }
 
 Write-Host ""

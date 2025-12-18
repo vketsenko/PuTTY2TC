@@ -20,12 +20,15 @@ Import PuTTY SSH sessions to Total Commander's SFTP plugin (sftpplug.ini).
 ### Import PuTTY Sessions
 
 ```cmd
-Import-PuTTYToSftpPlug.cmd [path] [-ConvertKeys]
+Import-PuTTYToSftpPlug.cmd [path] [-ConvertKeys] [-WhatIf] [-Backup] [-List]
 ```
 
 **Parameters:**
 - `path` - Path to sftpplug.ini or directory containing it (optional, defaults to current directory)
 - `-ConvertKeys` - Also convert PPK files to .pub/.pem format (optional)
+- `-WhatIf` - Preview changes without modifying files (optional)
+- `-Backup` - Backup existing sftpplug.ini before modifying (optional)
+- `-List` - List PuTTY sessions without importing (optional)
 
 **Examples:**
 
@@ -41,12 +44,25 @@ Import-PuTTYToSftpPlug.cmd "C:\TC" -ConvertKeys
 
 # Import to current directory and convert all PPK keys
 Import-PuTTYToSftpPlug.cmd -ConvertKeys
+
+# Preview what would be imported (dry run)
+Import-PuTTYToSftpPlug.cmd "C:\TC" -WhatIf
+
+# Preview import with key conversion
+Import-PuTTYToSftpPlug.cmd "C:\TC" -ConvertKeys -WhatIf
+
+# Backup before importing
+Import-PuTTYToSftpPlug.cmd "C:\TC" -ConvertKeys -Backup
+
+# List all PuTTY sessions (no import)
+Import-PuTTYToSftpPlug.cmd -List
 ```
 
 **PowerShell:**
 
 ```powershell
-.\Import-PuTTYToSftpPlug.ps1 -SftpPlugIni "C:\TC\sftpplug.ini" -ConvertKeys
+.\Import-PuTTYToSftpPlug.ps1 -SftpPlugIni "C:\TC\sftpplug.ini" -ConvertKeys -Backup
+.\Import-PuTTYToSftpPlug.ps1 -List
 ```
 
 ### Convert PPK Keys Only
