@@ -2,6 +2,10 @@
 
 Import PuTTY SSH sessions to Total Commander's SFTP plugin (sftpplug.ini).
 
+The repository also contains [libssh2-pq](libssh2-pq/), a build of `libssh2.dll` that gives the SFTP plugin
+itself post-quantum key exchange. It is separate from the import scripts; see
+[Post-quantum key exchange](#post-quantum-key-exchange).
+
 ## Features
 
 - Import PuTTY sessions from Windows registry to Total Commander SFTP plugin
@@ -150,7 +154,24 @@ Supported key types:
 - Password-protected PPK files are supported (use `-Passphrase "pass"` parameter) - **PPK v2 only**
 - PPK v3 format (PuTTY 0.75+, Argon2id) is not supported - re-export as PPK v2 from PuTTY
 - Converted .pem files are **unencrypted** (required for the SFTP plugin to work without prompting)
-- The plugin may not support servers using post-quantum cryptography (e.g., `sntrup761x25519-sha512@openssh.com`)
+- The official plugin has no post-quantum key exchange. The `libssh2.dll` from [libssh2-pq](libssh2-pq/) adds it (see below)
+
+## Post-quantum key exchange
+
+The official SFTP plugin (3.10) has no post-quantum key exchange, so it cannot connect to a server that allows
+nothing else. This is a limit of the plugin's `libssh2.dll`, not of the import scripts.
+
+The [libssh2-pq](libssh2-pq/) folder builds a replacement `libssh2.dll` that adds `mlkem768x25519-sha256`, the
+default key exchange of OpenSSH 10, and packs it into an installable copy of the plugin.
+[libssh2-pq/README.md](libssh2-pq/README.md) describes how to build, test and install it.
+
+- It applies to every connection of the plugin, imported or not. Nothing in `sftpplug.ini` or in the keys has
+  to change, and the import scripts work the same with either DLL.
+- 64-bit Total Commander only. The build runs in WSL (Ubuntu 24.04); the binaries are not kept in this
+  repository.
+- Only ML-KEM is added. A server that allows only `sntrup761x25519-sha512` (the post-quantum method of
+  OpenSSH 9.0 to 9.8) is still out of reach.
+- The keys stay RSA or Ed25519. PuTTY has no post-quantum key type, so the key converter has nothing to add.
 
 ## Credits
 
